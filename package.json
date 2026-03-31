@@ -1,0 +1,28 @@
+{
+  "name": "@anthropic/computer-use-mcp",
+  "version": "1.0.0",
+  "description": "Standalone Computer Use MCP Server - extracted from Claude Code",
+  "main": "dist/index.js",
+  "bin": {
+    "computer-use-mcp": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsup",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "node-mac-permissions": "^2.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "tsup": "^8.0.0",
+    "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "darwin"
+  ]
+}
