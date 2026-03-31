@@ -138,12 +138,12 @@ export class MacOsFallbackExecutor implements Executor {
 
   async checkScreenRecording(): Promise<boolean> {
     try {
-      // Try to take a small screenshot
-      const { stdout } = await execFileAsync("screencapture", ["-x", "-t", "png", "-"], {
-        encoding: "buffer",
-        maxBuffer: 1024 * 1024,
-      });
-      return stdout.length > 0;
+      // screencapture -x suppresses shutter sound; write to tmp to test
+      const tmpFile = path.join("/tmp", `cu-check-${Date.now()}.png`);
+      await execFileAsync("screencapture", ["-x", "-t", "png", tmpFile]);
+      const stat = await fs.stat(tmpFile).catch(() => null);
+      await fs.unlink(tmpFile).catch(() => {});
+      return (stat?.size ?? 0) > 0;
     } catch {
       return false;
     }
@@ -152,17 +152,15 @@ export class MacOsFallbackExecutor implements Executor {
   // === Display ===
 
   async screenshot(saveToDisk?: boolean, displayId?: number | "auto"): Promise<ScreenshotResult> {
-    const args = ["-x", "-t", "png", "-"];
+    // screencapture does NOT support stdout (-), must use a temp file
+    const tmpFile = path.join("/tmp", `cu-screenshot-${Date.now()}.png`);
+    const args = ["-x", "-t", "png", tmpFile];
 
-    // Note: display selection via screencapture -D is limited
-    // Full implementation would use CGDisplay APIs
+    await execFileAsync("screencapture", args);
+    const data = await fs.readFile(tmpFile);
+    await fs.unlink(tmpFile).catch(() => {});
 
-    const { stdout } = await execFileAsync("screencapture", args, {
-      encoding: "buffer",
-      maxBuffer: 100 * 1024 * 1024,
-    });
-
-    this.lastScreenshot = stdout;
+    this.lastScreenshot = data;
 
     // Get display info
     const displays = await this.listDisplays();
@@ -177,13 +175,13 @@ export class MacOsFallbackExecutor implements Executor {
 
     let savedPath: string | undefined;
     if (saveToDisk) {
-      const tmpPath = path.join("/tmp", `screenshot-${Date.now()}.png`);
-      await fs.writeFile(tmpPath, stdout);
+      const tmpPath = path.join("/tmp", `cu-screenshot-saved-${Date.now()}.png`);
+      await fs.writeFile(tmpPath, data);
       savedPath = tmpPath;
     }
 
     return {
-      data: stdout.toString("base64"),
+      data: data.toString("base64"),
       width: this.lastScreenshotMeta.width,
       height: this.lastScreenshotMeta.height,
       scaleFactor: this.lastScreenshotMeta.scaleFactor,
@@ -194,40 +192,22 @@ export class MacOsFallbackExecutor implements Executor {
   }
 
   async zoom(region: { x: number; y: number; w: number; h: number }, saveToDisk?: boolean): Promise<{ data: string; path?: string }> {
-    if (!this.lastScreenshot) {
-      await this.screenshot();
-    }
-
-    // Use sips to crop
-    const tmpIn = path.join("/tmp", `zoom-in-${Date.now()}.png`);
-    const tmpOut = path.join("/tmp", `zoom-out-${Date.now()}.png`);
-
-    await fs.writeFile(tmpIn, this.lastScreenshot!);
-
-    await execFileAsync("sips", [
-      "--cropToRectWidth", String(region.w),
-      "--cropToRectHeight", String(region.h),
-      "--cropToRectX", String(region.x),
-      "--cropToRectY", String(region.y),
-      "-s", "format", "png",
-      tmpIn,
-      "--out", tmpOut,
+    // Use screencapture -R x,y,w,h to capture a specific region directly
+    const tmpFile = path.join("/tmp", `cu-zoom-${Date.now()}.png`);
+    await execFileAsync("screencapture", [
+      "-x", "-t", "png",
+      "-R", `${region.x},${region.y},${region.w},${region.h}`,
+      tmpFile,
     ]);
 
-    const data = await fs.readFile(tmpOut);
+    const data = await fs.readFile(tmpFile);
     const base64 = data.toString("base64");
 
-    // Cleanup
-    await fs.unlink(tmpIn).catch(() => {});
-    await fs.unlink(tmpOut).catch(() => {});
-
-    let savedPath: string | undefined;
     if (saveToDisk) {
-      savedPath = path.join("/tmp", `zoom-${Date.now()}.png`);
-      await fs.writeFile(savedPath, data);
+      return { data: base64, path: tmpFile };
     }
-
-    return { data: base64, path: savedPath };
+    await fs.unlink(tmpFile).catch(() => {});
+    return { data: base64 };
   }
 
   async listDisplays(): Promise<DisplayInfo[]> {
@@ -326,15 +306,27 @@ export class MacOsFallbackExecutor implements Executor {
   }
 
   private async _click(x: number, y: number, button: string, clickCount: number, modifiers?: string[]): Promise<void> {
-    // Use cliclick for better mouse control if available, otherwise osascript
     const hasCliclick = await this._checkCommand("cliclick");
 
     if (hasCliclick) {
-      const modStr = modifiers?.map((m) => this._mapModifier(m)).join("") || "";
-      const clickCmd = clickCount === 2 ? "dc" : clickCount === 3 ? "tc" : "c";
-      await execFileAsync("cliclick", [`${modStr}${clickCmd}:${x},${y}`]);
+      const args: string[] = [];
+      // Press modifier keys down
+      const clModifiers = (modifiers ?? []).map(m => this._mapModifierForCliclick(m)).filter(Boolean);
+      if (clModifiers.length > 0) args.push(`kd:${clModifiers.join(",")}`);
+      // Click command: c / dc / tc / rc
+      if (button === "right") {
+        args.push(`rc:${x},${y}`);
+      } else if (clickCount === 3) {
+        args.push(`tc:${x},${y}`);
+      } else if (clickCount === 2) {
+        args.push(`dc:${x},${y}`);
+      } else {
+        args.push(`c:${x},${y}`);
+      }
+      // Release modifier keys
+      if (clModifiers.length > 0) args.push(`ku:${clModifiers.join(",")}`);
+      await execFileAsync("cliclick", args);
     } else {
-      // Fallback to osascript - limited click support
       await this.mouseMove(x, y);
       const btn = button === "right" ? "right click" : "click";
       for (let i = 0; i < clickCount; i++) {
@@ -358,22 +350,30 @@ export class MacOsFallbackExecutor implements Executor {
     this.mouseButtonDown = true;
     const hasCliclick = await this._checkCommand("cliclick");
     if (hasCliclick) {
-      await execFileAsync("cliclick", ["md:left"]);
+      const pos = await this.cursorPosition();
+      await execFileAsync("cliclick", [`dd:${pos.x},${pos.y}`]);
     }
   }
 
   async leftMouseUp(): Promise<void> {
+    if (!this.mouseButtonDown) return;
     this.mouseButtonDown = false;
     const hasCliclick = await this._checkCommand("cliclick");
     if (hasCliclick) {
-      await execFileAsync("cliclick", ["mu:left"]);
+      const pos = await this.cursorPosition();
+      await execFileAsync("cliclick", [`du:${pos.x},${pos.y}`]);
     }
   }
 
   async leftClickDrag(startX: number, startY: number, endX: number, endY: number): Promise<void> {
     const hasCliclick = await this._checkCommand("cliclick");
     if (hasCliclick) {
-      await execFileAsync("cliclick", [`dd:${startX},${startX}`, `dm:${endX},${endY}`, `du:${endX},${endY}`]);
+      // dd: start drag, dm: continue drag, du: end drag
+      await execFileAsync("cliclick", [
+        `dd:${startX},${startY}`,
+        `dm:${endX},${endY}`,
+        `du:${endX},${endY}`,
+      ]);
     } else {
       await this.mouseMove(startX, startY);
       await this.leftMouseDown();
@@ -385,94 +385,122 @@ export class MacOsFallbackExecutor implements Executor {
   }
 
   async scroll(x: number, y: number, direction: "up" | "down" | "left" | "right", amount: number): Promise<void> {
+    // cliclick has no scroll command; use osascript CGEvent scrolling
     await this.mouseMove(x, y);
-    const hasCliclick = await this._checkCommand("cliclick");
-
-    if (hasCliclick) {
-      const scrollCmd = direction === "up" ? "scroll-up" : direction === "down" ? "scroll-down" : direction;
-      await execFileAsync("cliclick", [`${scrollCmd}:${amount}`]);
-    } else {
-      // osascript scroll is very limited
-      const scrollScript = direction === "up"
-        ? `tell application "System Events" to key code 126 using {shift down}`
-        : `tell application "System Events" to key code 125 using {shift down}`;
-
-      for (let i = 0; i < amount; i++) {
-        await execFileAsync("osascript", ["-e", scrollScript]);
-        await this._sleep(20);
-      }
-    }
+    await this._sleep(50);
+    // Positive deltaY = scroll up, negative = scroll down (CGEvent convention)
+    const deltaY = direction === "up" ? amount : direction === "down" ? -amount : 0;
+    const deltaX = direction === "right" ? amount : direction === "left" ? -amount : 0;
+    await execFileAsync("osascript", ["-e", `
+      use framework "CoreGraphics"
+      set ev to current application's CGEventCreateScrollWheelEvent(missing value, current application's kCGScrollEventUnitLine, 2, ${deltaY}, ${deltaX})
+      current application's CGEventPost(current application's kCGHIDEventTap, ev)
+    `]);
   }
 
   async cursorPosition(): Promise<CursorPosition> {
-    // Requires native code - return center as fallback
+    // Mirror: rC().mouseLocation() from the native executor
+    // Fallback: cliclick p gives "x,y"
+    try {
+      const { stdout } = await execFileAsync("cliclick", ["p"]);
+      const [x, y] = stdout.trim().split(",").map(Number);
+      if (!isNaN(x) && !isNaN(y)) return { x, y };
+    } catch {}
+    // Last resort: ask osascript for mouse location via CoreGraphics
+    try {
+      const { stdout } = await execFileAsync("osascript", ["-e",
+        "tell application \"System Events\" to get mouse location"]);
+      const m = stdout.trim().match(/(\d+),\s*(\d+)/);
+      if (m) return { x: parseInt(m[1]), y: parseInt(m[2]) };
+    } catch {}
+    // True fallback: centre of primary display
     const size = await this.getDisplaySize();
-    return { x: size.width / 2, y: size.height / 2 };
+    return { x: Math.round(size.width / 2), y: Math.round(size.height / 2) };
   }
 
   // === Keyboard ===
 
   async type(text: string): Promise<void> {
-    const escapedText = text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    await execFileAsync("osascript", [
-      "-e",
-      `tell application "System Events" to keystroke "${escapedText}"`,
-    ]);
+    // Mirror source: handle newlines and tabs as key events, type the rest
+    // cliclick t:text supports unicode but not newlines
+    const hasCliclick = await this._checkCommand("cliclick");
+    const segments = text.split(/([\n\r\t])/);
+    for (const seg of segments) {
+      if (seg === "\n" || seg === "\r") {
+        await this.key("return");
+      } else if (seg === "\t") {
+        await this.key("tab");
+      } else if (seg.length === 0) {
+        continue;
+      } else if (hasCliclick) {
+        // cliclick t: handles unicode correctly
+        await execFileAsync("cliclick", [`t:${seg}`]);
+      } else {
+        const escaped = seg.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        await execFileAsync("osascript", ["-e",
+          `tell application "System Events" to keystroke "${escaped}"`]);
+      }
+    }
   }
 
   async key(keys: string, repeat: number = 1): Promise<void> {
-    const parts = keys.split("+");
+    const parts = keys.trim().split("+").map(s => s.trim()).filter(Boolean);
     const key = parts.pop()!;
-    const modifiers = parts.map((m) => this._mapModifierForOSA(m));
-
+    const mods = parts;
     const keyCode = this._getKeyCode(key);
+    const osaMods = mods.map(m => this._mapModifierForOSA(m)).filter(Boolean);
 
     for (let i = 0; i < repeat; i++) {
-      if (modifiers.length > 0) {
-        await execFileAsync("osascript", [
-          "-e",
-          `tell application "System Events" to key code ${keyCode} using {${modifiers.join(", ")}}`,
-        ]);
+      if (osaMods.length > 0) {
+        await execFileAsync("osascript", ["-e",
+          `tell application "System Events" to key code ${keyCode} using {${osaMods.join(", ")}}`]);
       } else {
-        await execFileAsync("osascript", [
-          "-e",
-          `tell application "System Events" to key code ${keyCode}`,
-        ]);
+        // Try cliclick kp: for named keys first (more reliable)
+        const clKey = this._mapKeyForCliclick(key);
+        if (clKey) {
+          try {
+            await execFileAsync("cliclick", [`kp:${clKey}`]);
+          } catch {
+            await execFileAsync("osascript", ["-e",
+              `tell application "System Events" to key code ${keyCode}`]);
+          }
+        } else {
+          await execFileAsync("osascript", ["-e",
+            `tell application "System Events" to key code ${keyCode}`]);
+        }
       }
       if (i < repeat - 1) await this._sleep(50);
     }
   }
 
   async holdKey(keys: string, durationSeconds: number): Promise<void> {
-    const parts = keys.split("+");
-    const keyCode = this._getKeyCode(parts.pop()!);
-    const modifiers = parts.map((m) => this._mapModifierForOSA(m));
+    const parts = keys.trim().split("+").map(s => s.trim()).filter(Boolean);
+    const key = parts.pop()!;
+    const mods = parts;
+    const keyCode = this._getKeyCode(key);
+    const clMods = mods.map(m => this._mapModifierForCliclick(m)).filter(Boolean);
+    const osaMods = mods.map(m => this._mapModifierForOSA(m)).filter(Boolean);
 
-    // Press down
-    if (modifiers.length > 0) {
-      await execFileAsync("osascript", [
-        "-e",
-        `tell application "System Events" to key down {${modifiers.join(", ")}}`,
-      ]);
+    // Press modifier keys down
+    if (clMods.length > 0) {
+      await execFileAsync("cliclick", [`kd:${clMods.join(",")}`]).catch(() =>
+        execFileAsync("osascript", ["-e",
+          `tell application "System Events" to key down {${osaMods.join(", ")}}`]));
     }
-    await execFileAsync("osascript", [
-      "-e",
-      `tell application "System Events" to key down (key code ${keyCode})`,
-    ]);
+    // Press main key down
+    await execFileAsync("osascript", ["-e",
+      `tell application "System Events" to key down (key code ${keyCode})`]);
 
-    // Wait
     await this._sleep(durationSeconds * 1000);
 
-    // Release
-    await execFileAsync("osascript", [
-      "-e",
-      `tell application "System Events" to key up (key code ${keyCode})`,
-    ]);
-    if (modifiers.length > 0) {
-      await execFileAsync("osascript", [
-        "-e",
-        `tell application "System Events" to key up {${modifiers.join(", ")}}`,
-      ]);
+    // Release main key
+    await execFileAsync("osascript", ["-e",
+      `tell application "System Events" to key up (key code ${keyCode})`]);
+    // Release modifiers
+    if (clMods.length > 0) {
+      await execFileAsync("cliclick", [`ku:${clMods.join(",")}`]).catch(() =>
+        execFileAsync("osascript", ["-e",
+          `tell application "System Events" to key up {${osaMods.join(", ")}}`]));
     }
   }
 
@@ -558,33 +586,54 @@ export class MacOsFallbackExecutor implements Executor {
   }
 
   private _mapModifier(mod: string): string {
+    // Legacy — kept for reference, use _mapModifierForCliclick instead
     const map: Record<string, string> = {
-      cmd: "m",
-      command: "m",
-      ctrl: "c",
-      control: "c",
-      alt: "a",
-      option: "a",
-      opt: "a",
-      shift: "s",
-      fn: "f",
+      cmd: "cmd", command: "cmd",
+      ctrl: "ctrl", control: "ctrl",
+      alt: "alt", option: "alt", opt: "alt",
+      shift: "shift",
+      fn: "fn",
+    };
+    return map[mod.toLowerCase()] || "";
+  }
+
+  // cliclick uses: kd:cmd,shift  kd:alt  etc.
+  private _mapModifierForCliclick(mod: string): string {
+    const map: Record<string, string> = {
+      cmd: "cmd", command: "cmd",
+      ctrl: "ctrl", control: "ctrl",
+      alt: "alt", option: "alt", opt: "alt",
+      shift: "shift",
+      fn: "fn",
     };
     return map[mod.toLowerCase()] || "";
   }
 
   private _mapModifierForOSA(mod: string): string {
     const map: Record<string, string> = {
-      cmd: "command down",
-      command: "command down",
-      ctrl: "control down",
-      control: "control down",
-      alt: "option down",
-      option: "option down",
-      opt: "option down",
+      cmd: "command down", command: "command down",
+      ctrl: "control down", control: "control down",
+      alt: "option down", option: "option down", opt: "option down",
       shift: "shift down",
       fn: "function down",
     };
     return map[mod.toLowerCase()] || "";
+  }
+
+  // Map key names to cliclick kp: identifiers
+  private _mapKeyForCliclick(key: string): string | null {
+    const map: Record<string, string> = {
+      return: "return", enter: "enter",
+      tab: "tab", space: "space",
+      delete: "delete", backspace: "delete",
+      escape: "esc", esc: "esc",
+      up: "arrow-up", down: "arrow-down", left: "arrow-left", right: "arrow-right",
+      home: "home", end: "end",
+      pageup: "page-up", pagedown: "page-down",
+      f1:"f1",f2:"f2",f3:"f3",f4:"f4",f5:"f5",f6:"f6",
+      f7:"f7",f8:"f8",f9:"f9",f10:"f10",f11:"f11",f12:"f12",
+    };
+    return map[key.toLowerCase()] ?? null;
   }
 
   private _getKeyCode(key: string): number {
