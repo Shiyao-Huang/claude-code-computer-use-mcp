@@ -11,9 +11,6 @@ export default defineConfig({
   dts: false,
   splitting: false,
   treeshake: true,
-  banner: {
-    js: "#!/usr/bin/env node",
-  },
   outDir: "dist",
   outExtension() {
     return {

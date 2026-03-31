@@ -34,6 +34,44 @@ chmod +x enable-chicago.sh
 curl -fsSL https://raw.githubusercontent.com/anthropics/claude-code-computer-use-mcp/main/install.sh | bash
 ```
 
+### Configure In Codex
+
+After installation, add this server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.computer-use-standalone]
+command = "node"
+args = ["/Users/swmt/.local/share/claude-code-computer-use-mcp/dist/cli.js"]
+```
+
+Or use the CLI:
+
+```bash
+codex mcp add computer-use-standalone -- node /Users/swmt/.local/share/claude-code-computer-use-mcp/dist/cli.js
+```
+
+### Configure In Claude Code
+
+You can add the same server to Claude Code with either config JSON or the CLI.
+
+Config file example:
+
+```json
+{
+  "computer-use-standalone": {
+    "type": "stdio",
+    "command": "node",
+    "args": ["/Users/swmt/.local/share/claude-code-computer-use-mcp/dist/cli.js"]
+  }
+}
+```
+
+Claude Code CLI:
+
+```bash
+claude mcp add -s user computer-use-standalone node /Users/swmt/.local/share/claude-code-computer-use-mcp/dist/cli.js
+```
+
 ## What is "Chicago"?
 
 **Chicago** is Anthropic's internal code name for the Computer Use feature in Claude Code. It consists of:
