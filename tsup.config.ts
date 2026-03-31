@@ -9,7 +9,15 @@ export default defineConfig({
   minify: false,
   sourcemap: true,
   dts: false,
+  splitting: false,
+  treeshake: true,
   banner: {
     js: "#!/usr/bin/env node",
+  },
+  outDir: "dist",
+  outExtension() {
+    return {
+      js: ".js",
+    };
   },
 });
